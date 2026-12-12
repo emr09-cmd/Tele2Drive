@@ -69,7 +69,10 @@ jobs:
 
       - name: Install dependencies
         if: steps.v.outputs.skip != 'true'
-        run: npm ci --no-audit --no-fund
+        # Electron 45 no longer downloads its binary on install: fetch it (the icon test reads electron.exe)
+        run: |
+          npm ci --no-audit --no-fund
+          node node_modules/electron/install.js
 
       - name: Download rclone and WinFsp into vendor/
         if: steps.v.outputs.skip != 'true'

@@ -1,4 +1,5 @@
 'use strict';
+if (process.platform !== 'win32') { console.log('SKIP: Windows-only test (reads C:\\Windows\\regedit.exe)'); process.exit(0); }
 // Ícones/miniaturas: leitura "preguiçosa", região de ícones do .exe e o pré-carregador do Windows.
 const assert = require('assert');
 const os = require('os');

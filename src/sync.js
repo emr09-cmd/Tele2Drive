@@ -159,6 +159,9 @@ function mesclarIndices(base, local, remoto) {
   // older than the base (restored from .bak, recreated empty, rolled back) would make every file
   // added since look "deleted on this computer" — drop the base and rely on tombstones instead.
   if (base && local && (Number(local.rev) || 0) < (Number(base.rev) || 0)) base = null;
+  // Same for the remote side: a remote index older than the base (e.g. saved by a fresh install
+  // that could not read the real one) must not read as "everything was deleted over there".
+  if (base && remoto && (Number(remoto.rev) || 0) < (Number(base.rev) || 0)) base = null;
   const mapa = (j) => new Map((j?.nodes || []).filter((n) => n.path !== '/').map((n) => [keyOf(n.path), n]));
   const B = mapa(base), L = mapa(local), R = mapa(remoto);
   const now = Date.now();

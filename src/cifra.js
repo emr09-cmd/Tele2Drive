@@ -61,4 +61,37 @@ function novoCifrador(chave) {
   return { iv: iv.toString('base64'), cifrar: (b) => c.update(b) };
 }
 
-module.exports = { idChave, criarCofre, embrulhar, abrirCofre, aplicarCTR, novoCifrador };
+// ---------- Índice selado ----------
+// Com a criptografia ligada, o índice salvo no canal também vai cifrado (AES-256-GCM com a
+// chave-mestra): sem a senha, ninguém vê nomes, pastas nem tamanhos dos arquivos. Do lado de fora
+// ficam só o cofre (a chave embrulhada pela senha, para outro PC conseguir abrir) e o número da revisão.
+const zlib = require('zlib');
+
+const estaSelado = (d) => !!(d && d.selado === 1 && d.cifra && d.dados);
+
+function selarIndice(chave, json) {
+  const cofre = json && json.meta && json.meta.cifra;
+  if (!cofre || cofre.id !== idChave(chave)) throw new Error('The encryption key does not belong to this index.');
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', chave, iv);
+  c.setAAD(Buffer.from('tele2drive-indice:' + cofre.id));
+  const dados = Buffer.concat([c.update(zlib.gzipSync(Buffer.from(JSON.stringify(json)))), c.final()]);
+  return { app: 'tele2drive', selado: 1, rev: json.rev || 0, cifra: cofre, iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), dados: dados.toString('base64') };
+}
+
+/** Abre um índice selado. Chave errada ou índice adulterado = erro (o GCM confere). */
+function abrirIndice(chave, env) {
+  if (!estaSelado(env)) throw new Error('Not a sealed index.');
+  if (env.cifra.id !== idChave(chave)) throw Object.assign(new Error('This index was sealed with another encryption key.'), { code: 'SENHA' });
+  const d = crypto.createDecipheriv('aes-256-gcm', chave, Buffer.from(env.iv, 'base64'));
+  d.setAAD(Buffer.from('tele2drive-indice:' + env.cifra.id));
+  d.setAuthTag(Buffer.from(env.tag, 'base64'));
+  const json = JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(Buffer.from(env.dados, 'base64')), d.final()])).toString('utf8'));
+  if (!json || !Array.isArray(json.nodes)) throw new Error('The sealed index is not valid.');
+  json.meta = json.meta && typeof json.meta === 'object' ? json.meta : {};
+  // a troca de senha feita em outro PC vem no envelope: vale o cofre mais novo
+  if (!json.meta.cifra || (env.cifra.at || 0) > (json.meta.cifra.at || 0)) json.meta.cifra = env.cifra;
+  return json;
+}
+
+module.exports = { idChave, criarCofre, embrulhar, abrirCofre, aplicarCTR, novoCifrador, estaSelado, selarIndice, abrirIndice };

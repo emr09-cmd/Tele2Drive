@@ -187,6 +187,50 @@ function req(port, method, p, { body, headers = {}, chunks } = {}) {
     ok('older index backups are kept for recovery (last 5)');
   }
 
+  // 9) sealed index: nothing readable on Telegram without the password
+  {
+    const cifra = require('../src/cifra');
+    const { chave, cofre } = cifra.criarCofre('senha-forte');
+    const json = { rev: 7, nodes: [{ path: '/', type: 'dir' }, { path: '/Secret plans.pdf', type: 'file', size: 12345, parts: [{ msgId: 3, size: 12345, cx: 'aaa' }] }], meta: { cifra: cofre } };
+    const env = cifra.selarIndice(chave, json);
+    const txt = JSON.stringify(env);
+    assert.ok(!txt.includes('Secret') && !txt.includes('12345'), 'no names or sizes in the envelope');
+    assert.deepStrictEqual(cifra.abrirIndice(chave, env).nodes, json.nodes);
+    assert.throws(() => cifra.abrirIndice(require('crypto').randomBytes(32), env), /another encryption key/);
+    const mexido = { ...env, dados: Buffer.from(Buffer.from(env.dados, 'base64').map((b, i) => (i === 5 ? b ^ 1 : b))).toString('base64') };
+    assert.throws(() => cifra.abrirIndice(chave, mexido), 'tampered envelope is rejected');
+    assert.throws(() => cifra.selarIndice(require('crypto').randomBytes(32), json), /does not belong/);
+
+    // new computer, no local index, sealed index on Telegram -> locked until the password
+    const { Engine } = require('../src/engine');
+    const dir = path.join(tmp, 'eng-selado');
+    fs.mkdirSync(dir, { recursive: true });
+    const e = new Engine({ dataDir: dir, rclonePath: path.join(dir, 'none.exe'), config: {}, saveConfig: () => {}, log: () => {} });
+    const salvos = [];
+    e.tg = { peer: {}, chave: null, async findLatestIndex(k) { return k && k >= 50 ? { msgId: 50, igual: true } : { msgId: 50, data: env }; }, async backupIndex(j, k) { salvos.push({ j, k }); return 60 + salvos.length; }, async deleteMessages() {} };
+    e.server = { port: 1 };
+    await e._loadIndex(false);
+    assert.strictEqual(e.index.stats().files, 0);
+    assert.ok(e._cifraInfo().indiceTrancado && e._cifraInfo().precisaSenha, 'UI asks for the password');
+    await e.backupNow();
+    assert.strictEqual(salvos.length, 0, 'no backup while locked (would replace the encrypted index)');
+    await assert.rejects(e.mount(), /encrypted/, 'drive does not mount empty');
+    assert.throws(() => e.desbloquearCifra('wrong-pass'), /Wrong/);
+    e.desbloquearCifra('senha-forte');
+    assert.ok(e.index.get('/Secret plans.pdf'), 'index loaded after the password');
+    assert.ok(!e._cifraInfo().indiceTrancado);
+    await e.backupNow();
+    assert.strictEqual(salvos.length, 1);
+    assert.ok(salvos[0].k && salvos[0].k.equals(chave), 'backup is sealed with the account key');
+    clearTimeout(e._backupTimer); clearTimeout(e._emitT); clearTimeout(e.index._saveTimer);
+
+    // merge: a remote index older than the base (fresh install that saw nothing) deletes nothing
+    const mk = (rev, nodes) => ({ rev, nodes: [{ path: '/', type: 'dir' }, ...nodes], meta: {} });
+    const base = mk(10, [f('/a.txt', 1), f('/b.txt', 2)]);
+    assert.strictEqual(mesclarIndices(base, mk(12, [f('/a.txt', 1), f('/b.txt', 2)]), mk(1, [])).json.nodes.length, 2);
+    ok('the index on Telegram is sealed; a new PC waits for the password instead of overwriting it');
+  }
+
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log('ALL OK (safety)');
   process.exit(0);

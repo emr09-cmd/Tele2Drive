@@ -9,13 +9,17 @@ const { StringSession } = require('telegram/sessions');
 const { CustomFile } = require('telegram/client/uploads');
 const { computeCheck } = require('telegram/Password');
 const { Previas } = require('./previas');
-const { aplicarCTR, novoCifrador } = require('./cifra');
+const { aplicarCTR, novoCifrador, selarIndice, estaSelado } = require('./cifra');
 const crypto = require('crypto');
 const APP_VERSION = require('../package.json').version;
 
 const CHANNEL_TITLE = 'Tele2Drive';
 const CHANNEL_MARK = '#teledisco-v1';
 const INDEX_FILE_NAME = 'teledisco-indice.json';
+// Encrypted index. A different name on purpose: builds before 1.0.0 only look for INDEX_FILE_NAME,
+// so they never try to read an envelope they cannot understand as if it were an (empty) index.
+const SEALED_INDEX_FILE_NAME = 'tele2drive-indice.selado.json';
+const NOMES_INDICE = new Set([INDEX_FILE_NAME, SEALED_INDEX_FILE_NAME]);
 const CHUNK = 1024 * 1024; // 1 MiB por requisição (máximo do upload.GetFile)
 const PARALLEL = 4;
 const UP_PARTE = 512 * 1024;            // tamanho de cada pedaço enviado (máximo do Telegram)
@@ -654,9 +658,14 @@ class TelegramStorage {
   }
 
   // ---------- Backup do índice dentro do próprio canal ----------
-  async backupIndex(json) {
-    const buf = Buffer.from(JSON.stringify(json));
-    const envio = this.novoEnvio({ nome: INDEX_FILE_NAME, tamanho: buf.length });
+  /**
+   * Saves the index in the channel. With a key (encryption unlocked and the account has a key vault)
+   * the index is sealed: names, folders and sizes are not readable on Telegram without the password.
+   */
+  async backupIndex(json, chave) {
+    const selar = !!(chave && json.meta && json.meta.cifra);
+    const buf = Buffer.from(JSON.stringify(selar ? selarIndice(chave, json) : json));
+    const envio = this.novoEnvio({ nome: selar ? SEALED_INDEX_FILE_NAME : INDEX_FILE_NAME, tamanho: buf.length });
     for (let o = 0; o < buf.length; o += UP_PARTE) await envio.escrever(buf.subarray(o, o + UP_PARTE));
     const { msgId } = await envio.concluir(`${CHANNEL_MARK} index rev ${json.rev}`);
     try { await this.client.invoke(new Api.messages.UpdatePinnedMessage({ peer: this.peer, id: msgId, silent: true })); } catch {}
@@ -669,7 +678,7 @@ class TelegramStorage {
       let best = null;
       for (const m of msgs || []) {
         const name = m.media?.document?.attributes?.find((a) => a.fileName)?.fileName;
-        if (name !== INDEX_FILE_NAME) continue;
+        if (!NOMES_INDICE.has(name)) continue;
         if (!best || m.id > best.id) best = m;
       }
       return best;
@@ -677,6 +686,7 @@ class TelegramStorage {
     // Read recent channel timeline first (avoids Telegram server-side search indexing lag after upload)
     let best = achar(await this.client.getMessages(this.peer, { limit: 30 }));
     if (!best) best = achar(await this.client.getMessages(this.peer, { limit: 30, search: INDEX_FILE_NAME }));
+    if (!best) best = achar(await this.client.getMessages(this.peer, { limit: 30, search: SEALED_INDEX_FILE_NAME }));
     // Many uploads after the last backup can push it out of the last 30 messages: the backup is
     // also pinned, and this computer knows the id of the one it saved.
     if (!best) { try { best = achar(await this.client.getMessages(this.peer, { ids: [new Api.InputMessagePinned()] })); } catch {} }
@@ -685,8 +695,8 @@ class TelegramStorage {
     if (conhecido && best.id <= conhecido) return { msgId: best.id, igual: true };
     const buf = await this.client.downloadMedia(best, {});
     const data = JSON.parse(Buffer.from(buf).toString('utf8'));
-    if (!data || !Array.isArray(data.nodes)) throw new Error('The index saved on Telegram is not valid');
-    return { msgId: best.id, data };
+    if (!data || !(Array.isArray(data.nodes) || estaSelado(data))) throw new Error('The index saved on Telegram is not valid');
+    return { msgId: best.id, data }; // data may be a sealed envelope: the engine opens it
   }
 
   async disconnect() { try { await this.client.disconnect(); } catch {} }
@@ -767,4 +777,4 @@ async function validarChave(apiId, apiHash) {
   }
 }
 
-module.exports = { regiaoIconesPE, infoMidia, TelegramStorage, validarChave, CHANNEL_TITLE, INDEX_FILE_NAME };
+module.exports = { regiaoIconesPE, infoMidia, TelegramStorage, validarChave, CHANNEL_TITLE, INDEX_FILE_NAME, SEALED_INDEX_FILE_NAME };

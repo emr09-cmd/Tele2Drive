@@ -135,12 +135,68 @@ class Engine {
   _cifraInfo() {
     const cofre = this.index.meta.cifra;
     const temChave = !!(this.tg && this.tg.chave);
-    return { ligado: !!this.config.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave };
+    return { ligado: !!this.config.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave, indiceTrancado: !!this._trancado };
   }
 
   _guardarChave(k) {
     this.config.chaveCifra = k.toString('base64');
     if (this.tg) this.tg.chave = k;
+  }
+
+  /** Key used to seal the index backup: only when it really belongs to this account's key vault. */
+  _chaveIndice() {
+    const k = this.tg && this.tg.chave, cofre = this.index.meta.cifra;
+    return k && cofre && cofre.id === cifra.idChave(k) ? k : null;
+  }
+
+  /**
+   * Opens a sealed index read from the channel. Returns the remote with plain data, or null when
+   * this computer does not have the password yet. In that case the drive stays "locked": the key
+   * vault is copied in so the password can be entered, and nothing is backed up (a stale index
+   * from here must not replace the newer encrypted one).
+   */
+  _abrirRemoto(remoto) {
+    if (!remoto || !remoto.data || !cifra.estaSelado(remoto.data)) return remoto;
+    const env = remoto.data;
+    const candidatas = [this.tg && this.tg.chave];
+    try { if (this.config.chaveCifra) candidatas.push(Buffer.from(this.config.chaveCifra, 'base64')); } catch {}
+    for (const k of candidatas) {
+      if (!k || k.length !== 32 || env.cifra.id !== cifra.idChave(k)) continue;
+      const data = cifra.abrirIndice(k, env); // tampered or corrupt envelope throws: nothing is applied
+      if (this.tg) this.tg.chave = k;
+      if (this._trancado && this._trancado.msgId <= remoto.msgId) this._trancado = null;
+      return { ...remoto, data };
+    }
+    if (!this._trancado || this._trancado.msgId < remoto.msgId) {
+      this._trancado = remoto;
+      const atual = this.index.meta.cifra;
+      if (!atual || atual.id !== env.cifra.id || (env.cifra.at || 0) > (atual.at || 0)) this.index.meta.cifra = env.cifra;
+      this.log('The drive index on Telegram is encrypted. Enter the encryption password in Options > Encryption to load it on this computer.');
+      this._emit();
+    }
+    return null;
+  }
+
+  /** After the password was accepted: load the index that was waiting for it. */
+  _aposDesbloquear() {
+    const r = this._trancado;
+    if (!r) return;
+    this._trancado = null;
+    let aberto;
+    try { aberto = this._abrirRemoto(r); } catch (e) { this._trancado = r; throw e; }
+    if (!aberto) return;
+    if (this._semLocal) {
+      this._semLocal = false;
+      this.index.fromJSON(aberto.data);
+      this.index.saveNow();
+      this._gravarBase(aberto.data);
+      this.config.lastBackupMsgId = aberto.msgId;
+      this.saveConfig(this.config);
+      migrarCategorias(this.index, this.log);
+      this.log(`Encrypted index opened: ${this.index.stats().files} files.`);
+    } else this._aplicarRemoto(aberto);
+    this._emit();
+    if (this.server && !this.mounter.letter && this.onLoggedIn) this.onLoggedIn();
   }
 
   /** Liga a criptografia dos próximos envios. 1ª vez cria a chave; depois só confere a senha. */
@@ -160,7 +216,9 @@ class Engine {
     this._guardarChave(k);
     this.config.cifrar = true;
     this.saveConfig(this.config);
-    this.log('Encryption on: the next uploaded files are encrypted.');
+    this._aposDesbloquear();
+    this.index.changed(); // the next index backup goes sealed
+    this.log('Encryption on: the next uploaded files and the drive index are encrypted.');
     this._emit();
     return this._cifraInfo();
   }
@@ -178,6 +236,7 @@ class Engine {
     if (!this.index.meta.cifra) throw new Error('No encrypted files in this account.');
     this._guardarChave(cifra.abrirCofre(this.index.meta.cifra, senha));
     this.saveConfig(this.config);
+    this._aposDesbloquear();
     this.log('Encryption password accepted: the encrypted files open on this computer now.');
     this._emit();
     return this._cifraInfo();
@@ -187,8 +246,9 @@ class Engine {
     if (!this.index.meta.cifra) throw new Error('Encryption is not turned on yet.');
     const k = cifra.abrirCofre(this.index.meta.cifra, atual);
     this.index.meta.cifra = cifra.embrulhar(k, nova);
-    this.index.changed();
     this._guardarChave(k);
+    this._aposDesbloquear();
+    this.index.changed();
     this.saveConfig(this.config);
     this.log('Encryption password changed.');
     this._emit();
@@ -399,6 +459,11 @@ class Engine {
       let remoto;
       try { remoto = await this.tg.findLatestIndex(null); }
       catch (e) { throw new Error('Could not read the drive index from Telegram (' + (e.errorMessage || e.message) + '). Try again in a moment.'); }
+      if (remoto && remoto.data && cifra.estaSelado(remoto.data)) {
+        const aberto = this._abrirRemoto(remoto);
+        if (!aberto) { this._semLocal = true; return; } // waits for the password (drive is not mounted)
+        remoto = aberto;
+      }
       if (remoto && remoto.data) {
         this.index.fromJSON(remoto.data);
         this.index.saveNow();
@@ -412,7 +477,7 @@ class Engine {
       return;
     }
     try {
-      const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+      const remoto = this._abrirRemoto(await this.tg.findLatestIndex(this.config.lastBackupMsgId));
       if (remoto && !remoto.igual) this._aplicarRemoto(remoto);
     } catch (e) { this.log('Could not read the index from the channel:', e.message); }
     migrarCategorias(this.index, this.log);
@@ -453,7 +518,7 @@ class Engine {
   buscarMudancas() {
     return this._serial(async () => {
       if (!this.tg || !this.tg.peer) return false;
-      const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+      const remoto = this._abrirRemoto(await this.tg.findLatestIndex(this.config.lastBackupMsgId));
       this._ultimaBusca = Date.now();
       if (!remoto || remoto.igual) { this._emit(); return false; }
       this._aplicarRemoto(remoto);
@@ -525,6 +590,7 @@ class Engine {
   /** Traz para a unidade os arquivos novos das conversas marcadas. */
   sincronizar() {
     if (this._sync) return this._sync;
+    if (this._trancado && this._semLocal) return Promise.reject(new Error('Enter the encryption password first (Options > Encryption).'));
     this._sync = (async () => {
       try {
         await this.buscarMudancas().catch((e) => this.log('Could not check for changes:', e.message));
@@ -573,6 +639,7 @@ class Engine {
   cicloPastas(completo) {
     return this._serial(async () => {
       if (!this.tg || !this.tg.peer) return;
+      if (this._trancado && this._semLocal) return; // nothing loaded yet: wait for the password
       const meta = this.index.meta;
       if (!meta.pastasMigradas) { // versões antigas: as pastas que já existiam também ganham canal
         for (const n of this.index.list('/')) if (n.type === 'dir') { const t = this.pastas.topo(n.path); if (t) this.pastas.pendentes.add(t); }
@@ -628,6 +695,7 @@ class Engine {
   async mount(letter) {
     if (!this.server) throw new Error('Sign in to Telegram first.');
     if (this.mounter.letter) return this.state();
+    if (this._trancado && this._semLocal) throw new Error('This drive is encrypted: enter the encryption password in Options > Encryption first.');
     if (letter) { this.config.letter = letter; this.saveConfig(this.config); }
     else {
       // automático: usa a letra salva (padrão T) ou a primeira livre a partir do fim
@@ -746,12 +814,14 @@ class Engine {
     return this._serial(async () => {
       // antes de salvar, junta o que outro computador tenha mudado (para não apagar o trabalho dele)
       try {
-        const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+        const remoto = this._abrirRemoto(await this.tg.findLatestIndex(this.config.lastBackupMsgId));
         if (remoto && !remoto.igual) this._aplicarRemoto(remoto);
       } catch (e) { this.log('Could not check the channel index:', e.message); }
+      if (this._trancado) { this.log('Index backup paused: enter the encryption password to merge with the encrypted index on Telegram first.'); return; }
       const old = this.config.lastBackupMsgId;
       const json = this.index.toJSON();
-      const id = await this.tg.backupIndex(json);
+      const chave = this._chaveIndice();
+      const id = await this.tg.backupIndex(json, chave);
       clearTimeout(this._backupTimer); this._backupTimer = null;
       this.config.lastBackupMsgId = id;
       // Keep the last few index backups on Telegram instead of only one: if a bad index is ever
@@ -759,7 +829,10 @@ class Engine {
       const hist = (Array.isArray(this.config.backupsIndice) ? this.config.backupsIndice : []).filter((x) => Number.isInteger(x) && x !== id);
       if (old && old !== id && !hist.includes(old)) hist.push(old);
       hist.push(id);
-      const apagar = hist.length > BACKUPS_MANTIDOS ? hist.splice(0, hist.length - BACKUPS_MANTIDOS) : [];
+      let apagar = hist.length > BACKUPS_MANTIDOS ? hist.splice(0, hist.length - BACKUPS_MANTIDOS) : [];
+      // First sealed backup: the older plain copies still show file names, so they go now.
+      if (chave && !this.config.indiceSelado) { apagar = apagar.concat(hist.filter((x) => x !== id)); hist.splice(0, hist.length, id); }
+      this.config.indiceSelado = !!chave;
       this.config.backupsIndice = hist;
       this.saveConfig(this.config);
       this._gravarBase(json);
@@ -771,7 +844,8 @@ class Engine {
   async logout() {
     await this.shutdown();
     if (this.tg) { await this.tg.connect().catch(() => {}); await this.tg.logout(); await this.tg.disconnect(); }
-    this.config.session = ''; this.config.channel = null; this.config.lastBackupMsgId = null; this.config.backupsIndice = []; this.config.chaveCifra = ''; this.config.cifrar = false;
+    this._trancado = null; this._semLocal = false;
+    this.config.session = ''; this.config.channel = null; this.config.lastBackupMsgId = null; this.config.backupsIndice = []; this.config.indiceSelado = false; this.config.chaveCifra = ''; this.config.cifrar = false;
     if (this.tg) this.tg.chave = null;
     this.saveConfig(this.config);
     // the index (and its .bak) belongs to this account: the next login may be another one

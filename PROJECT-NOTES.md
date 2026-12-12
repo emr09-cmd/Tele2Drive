@@ -189,5 +189,16 @@ Every fix has a regression test in `test/test-seguranca.js` (part of `npm test`)
   Portuguese `parte`), so pieces from another PC were imported as junk files.
 - WebDAV token compared with `timingSafeEqual`; MKCOL under a file returns 409.
 
-Known limitation kept on purpose: the index backup on Telegram is not encrypted, so names and sizes
-of encrypted files are visible to anyone with access to the account (contents are not).
+- **Sealed index**: when the account has an encryption key vault and this PC has the password, the
+  index backup is sealed (AES-256-GCM with the master key, gzip inside, AAD = vault id) and saved as
+  `tele2drive-indice.selado.json`. Only the vault and the rev number stay readable. The different
+  file name keeps pre-1.0 builds from reading the envelope as an empty index. On the first sealed
+  backup the older plain backups are deleted (they still show names). A PC without the password
+  sees the index as locked: nothing is mounted (when there is no local index) and backups pause
+  until the password is entered, then the waiting index is loaded/merged (`_aposDesbloquear`).
+- Merge also drops the base when the *remote* index is older than it (e.g. an old build on another
+  PC that saved a fresh empty index).
+- `test-icones` and `test-drive` skip themselves outside Windows, so `npm test` runs end to end.
+
+Update every PC to 1.0.0: a pre-1.0 build cannot read the sealed index, so it keeps working from
+its own local copy and its backups are plain until a 1.0 PC merges and seals them again.

@@ -243,6 +243,8 @@ drive's files itself, and a synchronous call freezes everything. Use `fs.promise
 - **Session encrypted by Windows** (DPAPI, through Electron's `safeStorage`), with a backup copy of
   the config file. Lost the PC? End the session on your phone under Settings › Devices.
 - **Optional file encryption** with your own password: not even Telegram can open the contents.
+  The drive index saved in the channel is encrypted too, so file names, folders and sizes stay
+  private. Update every PC to 1.0.0 when you use encryption.
 - **The program never asks for your account password**, only the Telegram code or the two-step
   password if you have one.
 - **No telemetry**, no third-party server in the middle: your PC talks straight to Telegram.

@@ -202,6 +202,13 @@ npm install
      their own)
    - `npm run dist` — both
 
+**Releases are automatic.** `.github/workflows/release.yml` runs on every push to `main`: when the
+`version` in `package.json` has no release yet, it downloads rclone and WinFsp, runs the tests on
+Windows, builds the **public** setup and portable, and publishes them on the Releases page as
+`v<version>` (plus `SHA256SUMS.txt`). To ship a new version, bump `version` and push. *Run workflow*
+in the Actions tab rebuilds the current version and replaces its files. The personal build (with
+the app key) is never built or uploaded by CI.
+
 Helper scripts:
 
 | Command | What it does |

@@ -9,12 +9,17 @@ const { StringSession } = require('telegram/sessions');
 const { CustomFile } = require('telegram/client/uploads');
 const { computeCheck } = require('telegram/Password');
 const { Previas } = require('./previas');
-const { aplicarCTR, novoCifrador } = require('./cifra');
+const { aplicarCTR, novoCifrador, selarIndice, estaSelado } = require('./cifra');
 const crypto = require('crypto');
+const APP_VERSION = require('../package.json').version;
 
 const CHANNEL_TITLE = 'Tele2Drive';
 const CHANNEL_MARK = '#teledisco-v1';
 const INDEX_FILE_NAME = 'teledisco-indice.json';
+// Encrypted index. A different name on purpose: builds before 1.0.0 only look for INDEX_FILE_NAME,
+// so they never try to read an envelope they cannot understand as if it were an (empty) index.
+const SEALED_INDEX_FILE_NAME = 'tele2drive-indice.selado.json';
+const NOMES_INDICE = new Set([INDEX_FILE_NAME, SEALED_INDEX_FILE_NAME]);
 const CHUNK = 1024 * 1024; // 1 MiB por requisição (máximo do upload.GetFile)
 const PARALLEL = 4;
 const UP_PARTE = 512 * 1024;            // tamanho de cada pedaço enviado (máximo do Telegram)
@@ -50,7 +55,7 @@ class TelegramStorage {
       connectionRetries: 10,
       autoReconnect: true,
       deviceModel: 'Tele2Drive',
-      appVersion: '0.11.1',
+      appVersion: APP_VERSION,
       systemVersion: 'Windows',
     });
     this.client.setLogLevel('error');
@@ -172,21 +177,33 @@ class TelegramStorage {
     if (saved && saved.id && saved.hash) {
       this.peer = new Api.InputPeerChannel({ channelId: bigInt(saved.id), accessHash: bigInt(saved.hash) });
       try {
-        await this.client.invoke(new Api.channels.GetChannels({ id: [new Api.InputChannel({ channelId: bigInt(saved.id), accessHash: bigInt(saved.hash) })] }));
-        return { ...saved, created: false };
-      } catch (e) { this.log('Saved channel invalid, searching...', e.message); this.peer = null; }
+        const r = await this.client.invoke(new Api.channels.GetChannels({ id: [new Api.InputChannel({ channelId: bigInt(saved.id), accessHash: bigInt(saved.hash) })] }));
+        const c = r.chats && r.chats[0];
+        if (c && !(c instanceof Api.ChannelForbidden) && !c.left) return { ...saved, title: c.title || saved.title, created: false };
+        this.log('Saved channel is no longer accessible, searching...');
+      } catch (e) {
+        // Only a definite "this channel is gone" answer may lead to searching/creating another one.
+        // A network error must NOT: a brand new empty channel would make every file look deleted.
+        if (!/CHANNEL_INVALID|CHANNEL_PRIVATE|CHANNEL_PUBLIC_GROUP_NA/.test(e.errorMessage || '')) throw e;
+        this.log('Saved channel invalid, searching...', e.errorMessage);
+      }
+      this.peer = null;
     }
-    // procura nos diálogos um canal criado pelo app
-    for await (const d of this.client.iterDialogs({ limit: 500 })) {
+    // Look for the app's channel by its marker. The title may have been renamed by the user, so the
+    // usual title is tried first and then every other broadcast channel this account created.
+    const candidatos = [];
+    for await (const d of this.client.iterDialogs({ limit: 2000 })) {
       const ent = d.entity;
-      if (ent instanceof Api.Channel && ent.creator && ent.title === CHANNEL_TITLE) {
-        try {
-          const full = await this.client.invoke(new Api.channels.GetFullChannel({ channel: ent }));
-          if ((full.fullChat.about || '').includes(CHANNEL_MARK)) {
-            this.peer = new Api.InputPeerChannel({ channelId: ent.id, accessHash: ent.accessHash });
-            return { id: ent.id.toString(), hash: ent.accessHash.toString(), title: ent.title, created: false };
-          }
-        } catch {}
+      if (!(ent instanceof Api.Channel) || !ent.creator || !ent.broadcast || ent.left) continue;
+      if (ent.title === CHANNEL_TITLE) candidatos.unshift(ent); else candidatos.push(ent);
+    }
+    for (const ent of candidatos) {
+      let full;
+      try { full = await this.client.invoke(new Api.channels.GetFullChannel({ channel: ent })); }
+      catch (e) { if (e.seconds) throw e; continue; }
+      if ((full.fullChat.about || '').includes(CHANNEL_MARK)) {
+        this.peer = new Api.InputPeerChannel({ channelId: ent.id, accessHash: ent.accessHash });
+        return { id: ent.id.toString(), hash: ent.accessHash.toString(), title: ent.title, created: false };
       }
     }
     const res = await this.client.invoke(new Api.channels.CreateChannel({
@@ -462,7 +479,19 @@ class TelegramStorage {
   _chavePrev(part) {
     const ref = typeof part === 'object' ? part.chat : null;
     const id = typeof part === 'object' ? part.msgId : part;
-    return (ref ? `${ref.type}${ref.id || ''}` : 'tdc') + ':' + id + (part && part.thumb ? ':' + part.thumb : '');
+    // The main channel's id is part of the key: message numbers restart in every channel, so a
+    // cache filled under another account/channel must never answer for this one.
+    const principal = 'tdc' + (this.peer && this.peer.channelId ? this.peer.channelId.toString() : '');
+    return (ref ? `${ref.type}${ref.id || ''}` : principal) + ':' + id + (part && part.thumb ? ':' + part.thumb : '');
+  }
+
+  /** Bytes a chunk at 'offset' must have (null when the part size is unknown). */
+  _tamEsperado(part, offset) {
+    // photos imported from chats carry an approximate size (largest thumbnail): not checkable
+    if (typeof part !== 'object' || part.thumb) return null;
+    const size = Number(part.size) || 0;
+    if (!size || offset >= size) return null;
+    return Math.min(CHUNK, size - offset);
   }
 
   /** O 1º trecho de todo arquivo e o último (se o tamanho é conhecido) ficam guardados em disco. */
@@ -490,8 +519,15 @@ class TelegramStorage {
 
   async _trecho(part, offset, state) {
     const anotar = (b) => { try { this._anotarRegiao(part, this._abrir(part, 0, b)); } catch {} };
-    if (this.previas) { const b = await this.previas.ler(this._chavePrev(part), offset); if (b) { if (offset === 0) anotar(b); return b; } }
+    const esperado = this._tamEsperado(part, offset);
+    if (this.previas) {
+      const b = await this.previas.ler(this._chavePrev(part), offset);
+      if (b && (esperado === null || b.length === esperado)) { if (offset === 0) anotar(b); return b; }
+    }
     const buf = await this._getChunk(part, offset, state);
+    if (esperado !== null && buf.length !== esperado) {
+      throw Object.assign(new Error(`Telegram returned ${buf.length} bytes at offset ${offset}, expected ${esperado}`), { code: 'ESHORT' });
+    }
     if (offset === 0 && this.previas) anotar(buf);
     if (this._cacheavel(part, offset)) this.previas.gravar(this._chavePrev(part), offset, buf).catch(() => {});
     return buf;
@@ -622,9 +658,14 @@ class TelegramStorage {
   }
 
   // ---------- Backup do índice dentro do próprio canal ----------
-  async backupIndex(json) {
-    const buf = Buffer.from(JSON.stringify(json));
-    const envio = this.novoEnvio({ nome: INDEX_FILE_NAME, tamanho: buf.length });
+  /**
+   * Saves the index in the channel. With a key (encryption unlocked and the account has a key vault)
+   * the index is sealed: names, folders and sizes are not readable on Telegram without the password.
+   */
+  async backupIndex(json, chave) {
+    const selar = !!(chave && json.meta && json.meta.cifra);
+    const buf = Buffer.from(JSON.stringify(selar ? selarIndice(chave, json) : json));
+    const envio = this.novoEnvio({ nome: selar ? SEALED_INDEX_FILE_NAME : INDEX_FILE_NAME, tamanho: buf.length });
     for (let o = 0; o < buf.length; o += UP_PARTE) await envio.escrever(buf.subarray(o, o + UP_PARTE));
     const { msgId } = await envio.concluir(`${CHANNEL_MARK} index rev ${json.rev}`);
     try { await this.client.invoke(new Api.messages.UpdatePinnedMessage({ peer: this.peer, id: msgId, silent: true })); } catch {}
@@ -637,7 +678,7 @@ class TelegramStorage {
       let best = null;
       for (const m of msgs || []) {
         const name = m.media?.document?.attributes?.find((a) => a.fileName)?.fileName;
-        if (name !== INDEX_FILE_NAME) continue;
+        if (!NOMES_INDICE.has(name)) continue;
         if (!best || m.id > best.id) best = m;
       }
       return best;
@@ -645,11 +686,17 @@ class TelegramStorage {
     // Read recent channel timeline first (avoids Telegram server-side search indexing lag after upload)
     let best = achar(await this.client.getMessages(this.peer, { limit: 30 }));
     if (!best) best = achar(await this.client.getMessages(this.peer, { limit: 30, search: INDEX_FILE_NAME }));
+    if (!best) best = achar(await this.client.getMessages(this.peer, { limit: 30, search: SEALED_INDEX_FILE_NAME }));
+    // Many uploads after the last backup can push it out of the last 30 messages: the backup is
+    // also pinned, and this computer knows the id of the one it saved.
+    if (!best) { try { best = achar(await this.client.getMessages(this.peer, { ids: [new Api.InputMessagePinned()] })); } catch {} }
+    if (!best && conhecido) { try { best = achar(await this.client.getMessages(this.peer, { ids: [conhecido] })); } catch {} }
     if (!best) return null;
     if (conhecido && best.id <= conhecido) return { msgId: best.id, igual: true };
     const buf = await this.client.downloadMedia(best, {});
     const data = JSON.parse(Buffer.from(buf).toString('utf8'));
-    return { msgId: best.id, data };
+    if (!data || !(Array.isArray(data.nodes) || estaSelado(data))) throw new Error('The index saved on Telegram is not valid');
+    return { msgId: best.id, data }; // data may be a sealed envelope: the engine opens it
   }
 
   async disconnect() { try { await this.client.disconnect(); } catch {} }
@@ -710,7 +757,7 @@ async function validarChave(apiId, apiHash) {
   if (!Number.isInteger(id) || id <= 0) throw new Error('api_id must be a number.');
   if (!/^[0-9a-f]{32}$/.test(hash)) throw new Error('api_hash must be 32 hexadecimal characters (0-9, a-f).');
   const c = new TelegramClient(new StringSession(''), id, hash, {
-    connectionRetries: 1, autoReconnect: false, deviceModel: 'Tele2Drive', appVersion: '0.11.1', systemVersion: 'Windows',
+    connectionRetries: 1, autoReconnect: false, deviceModel: 'Tele2Drive', appVersion: APP_VERSION, systemVersion: 'Windows',
   });
   c.setLogLevel('error');
   try {
@@ -730,4 +777,4 @@ async function validarChave(apiId, apiHash) {
   }
 }
 
-module.exports = { regiaoIconesPE, infoMidia, TelegramStorage, validarChave, CHANNEL_TITLE, INDEX_FILE_NAME };
+module.exports = { regiaoIconesPE, infoMidia, TelegramStorage, validarChave, CHANNEL_TITLE, INDEX_FILE_NAME, SEALED_INDEX_FILE_NAME };

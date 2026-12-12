@@ -1,4 +1,5 @@
 'use strict';
+if (process.platform !== 'win32') { console.log('SKIP: Windows-only test (mounts a real drive with rclone + WinFsp)'); process.exit(0); }
 // Teste de ponta a ponta SEM Telegram: armazenamento falso em pasta local,
 // servidor WebDAV real e montagem real com rclone + WinFsp.
 // Uso: node test/test-drive.js

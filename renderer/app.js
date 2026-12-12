@@ -289,6 +289,7 @@ function renderCifra(c) {
   $('cifraAtiva').classList.toggle('oculto', !(c.existe && c.desbloqueada));
   if (document.activeElement !== $('optCifrar')) $('optCifrar').checked = c.ligado;
   $('cifraStatus').textContent = !c.existe ? 'Off.'
+    : c.indiceTrancado ? 'Your drive list is encrypted on Telegram. Enter the password to load your files on this computer.'
     : c.precisaSenha ? 'This account has encrypted files. Enter the password to open them on this computer.'
     : c.ligado ? '🔒 On: the next uploaded files are encrypted.' : 'Off for the next uploads (files already encrypted still open).';
 }

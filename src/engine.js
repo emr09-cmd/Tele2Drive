@@ -22,6 +22,8 @@ function normalizaTelefone(p) {
   return '+' + d;
 }
 
+const BACKUPS_MANTIDOS = 5; // index backups kept in the channel
+
 const comTempo = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), ms))]);
 
 class Engine {
@@ -133,12 +135,68 @@ class Engine {
   _cifraInfo() {
     const cofre = this.index.meta.cifra;
     const temChave = !!(this.tg && this.tg.chave);
-    return { ligado: !!this.config.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave };
+    return { ligado: !!this.config.cifrar && temChave, existe: !!cofre, desbloqueada: temChave, precisaSenha: !!cofre && !temChave, indiceTrancado: !!this._trancado };
   }
 
   _guardarChave(k) {
     this.config.chaveCifra = k.toString('base64');
     if (this.tg) this.tg.chave = k;
+  }
+
+  /** Key used to seal the index backup: only when it really belongs to this account's key vault. */
+  _chaveIndice() {
+    const k = this.tg && this.tg.chave, cofre = this.index.meta.cifra;
+    return k && cofre && cofre.id === cifra.idChave(k) ? k : null;
+  }
+
+  /**
+   * Opens a sealed index read from the channel. Returns the remote with plain data, or null when
+   * this computer does not have the password yet. In that case the drive stays "locked": the key
+   * vault is copied in so the password can be entered, and nothing is backed up (a stale index
+   * from here must not replace the newer encrypted one).
+   */
+  _abrirRemoto(remoto) {
+    if (!remoto || !remoto.data || !cifra.estaSelado(remoto.data)) return remoto;
+    const env = remoto.data;
+    const candidatas = [this.tg && this.tg.chave];
+    try { if (this.config.chaveCifra) candidatas.push(Buffer.from(this.config.chaveCifra, 'base64')); } catch {}
+    for (const k of candidatas) {
+      if (!k || k.length !== 32 || env.cifra.id !== cifra.idChave(k)) continue;
+      const data = cifra.abrirIndice(k, env); // tampered or corrupt envelope throws: nothing is applied
+      if (this.tg) this.tg.chave = k;
+      if (this._trancado && this._trancado.msgId <= remoto.msgId) this._trancado = null;
+      return { ...remoto, data };
+    }
+    if (!this._trancado || this._trancado.msgId < remoto.msgId) {
+      this._trancado = remoto;
+      const atual = this.index.meta.cifra;
+      if (!atual || atual.id !== env.cifra.id || (env.cifra.at || 0) > (atual.at || 0)) this.index.meta.cifra = env.cifra;
+      this.log('The drive index on Telegram is encrypted. Enter the encryption password in Options > Encryption to load it on this computer.');
+      this._emit();
+    }
+    return null;
+  }
+
+  /** After the password was accepted: load the index that was waiting for it. */
+  _aposDesbloquear() {
+    const r = this._trancado;
+    if (!r) return;
+    this._trancado = null;
+    let aberto;
+    try { aberto = this._abrirRemoto(r); } catch (e) { this._trancado = r; throw e; }
+    if (!aberto) return;
+    if (this._semLocal) {
+      this._semLocal = false;
+      this.index.fromJSON(aberto.data);
+      this.index.saveNow();
+      this._gravarBase(aberto.data);
+      this.config.lastBackupMsgId = aberto.msgId;
+      this.saveConfig(this.config);
+      migrarCategorias(this.index, this.log);
+      this.log(`Encrypted index opened: ${this.index.stats().files} files.`);
+    } else this._aplicarRemoto(aberto);
+    this._emit();
+    if (this.server && !this.mounter.letter && this.onLoggedIn) this.onLoggedIn();
   }
 
   /** Liga a criptografia dos próximos envios. 1ª vez cria a chave; depois só confere a senha. */
@@ -158,7 +216,9 @@ class Engine {
     this._guardarChave(k);
     this.config.cifrar = true;
     this.saveConfig(this.config);
-    this.log('Encryption on: the next uploaded files are encrypted.');
+    this._aposDesbloquear();
+    this.index.changed(); // the next index backup goes sealed
+    this.log('Encryption on: the next uploaded files and the drive index are encrypted.');
     this._emit();
     return this._cifraInfo();
   }
@@ -176,6 +236,7 @@ class Engine {
     if (!this.index.meta.cifra) throw new Error('No encrypted files in this account.');
     this._guardarChave(cifra.abrirCofre(this.index.meta.cifra, senha));
     this.saveConfig(this.config);
+    this._aposDesbloquear();
     this.log('Encryption password accepted: the encrypted files open on this computer now.');
     this._emit();
     return this._cifraInfo();
@@ -185,8 +246,9 @@ class Engine {
     if (!this.index.meta.cifra) throw new Error('Encryption is not turned on yet.');
     const k = cifra.abrirCofre(this.index.meta.cifra, atual);
     this.index.meta.cifra = cifra.embrulhar(k, nova);
-    this.index.changed();
     this._guardarChave(k);
+    this._aposDesbloquear();
+    this.index.changed();
     this.saveConfig(this.config);
     this.log('Encryption password changed.');
     this._emit();
@@ -352,6 +414,14 @@ class Engine {
     this.user = await comTempo(this.tg.me(), 30000);
     this.log('Signed in as', this.user.name || this.user.phone);
     const ch = await comTempo(this.tg.ensureChannel(this.config.channel), 60000);
+    const anterior = this.config.channel && this.config.channel.id;
+    if (anterior && String(anterior) !== String(ch.id)) {
+      // The local index points at messages of another channel: keep it aside instead of letting the
+      // checks below conclude that every file was deleted.
+      this._arquivarIndiceLocal(anterior);
+      this.config.lastBackupMsgId = null;
+      this.log(`The drive channel changed. The previous local index was kept as indice-${anterior}.json.`);
+    }
     if (ch.created) this.log('Private channel created:', ch.title);
     else this.log('Using channel:', ch.title || this.config.channel?.title);
     this.config.channel = { id: ch.id, hash: ch.hash, title: ch.title || this.config.channel?.title || 'Tele2Drive' };
@@ -366,21 +436,49 @@ class Engine {
     if (this.onLoggedIn) this.onLoggedIn();
   }
 
+  _arqIndice() { return path.join(this.dataDir, 'indice.json'); }
+
+  _arquivarIndiceLocal(sufixo) {
+    const destino = path.join(this.dataDir, `indice-${String(sufixo).replace(/[^\w-]/g, '')}.json`);
+    try { if (fs.existsSync(this._arqIndice())) fs.copyFileSync(this._arqIndice(), destino); } catch {}
+    for (const f of [this._arqIndice(), this._arqIndice() + '.bak', this._arqIndice() + '.tmp', this._arqBase()]) { try { fs.rmSync(f, { force: true }); } catch {} }
+    this.index._reset();
+  }
+
   async _loadIndex(fresh) {
     const hasLocal = this.index.load();
+    if (hasLocal && this.index.loadedFrom === 'backup') {
+      // The previous copy is older than the last sync: the base no longer describes it.
+      try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
+      this.log('The local index was damaged: the previous copy was restored and will be merged with the one on Telegram.');
+    }
     if (fresh) { if (!hasLocal) this.index.saveNow(); return; }
-    try {
-      const remoto = await this.tg.findLatestIndex(hasLocal ? this.config.lastBackupMsgId : null);
-      if (remoto && !remoto.igual) {
-        if (!hasLocal) {
-          this.index.fromJSON(remoto.data);
-          this.index.saveNow();
-          this._gravarBase(remoto.data);
-          this.config.lastBackupMsgId = remoto.msgId;
-          this.saveConfig(this.config);
-          this.log(`Index restored from Telegram (${this.index.stats().files} files).`);
-        } else this._aplicarRemoto(remoto);
+    if (!hasLocal) {
+      // Nothing local: the index on Telegram is the only copy. If it cannot be read right now,
+      // stop here — carrying on with an empty index would overwrite the real one at the next backup.
+      let remoto;
+      try { remoto = await this.tg.findLatestIndex(null); }
+      catch (e) { throw new Error('Could not read the drive index from Telegram (' + (e.errorMessage || e.message) + '). Try again in a moment.'); }
+      if (remoto && remoto.data && cifra.estaSelado(remoto.data)) {
+        const aberto = this._abrirRemoto(remoto);
+        if (!aberto) { this._semLocal = true; return; } // waits for the password (drive is not mounted)
+        remoto = aberto;
       }
+      if (remoto && remoto.data) {
+        this.index.fromJSON(remoto.data);
+        this.index.saveNow();
+        this._gravarBase(remoto.data);
+        this.config.lastBackupMsgId = remoto.msgId;
+        this.saveConfig(this.config);
+        this.log(`Index restored from Telegram (${this.index.stats().files} files).`);
+      } else this.log('No index found on Telegram: starting with an empty drive.');
+      migrarCategorias(this.index, this.log);
+      this.log(`Index: ${this.index.stats().files} files, ${this.index.stats().dirs} folders.`);
+      return;
+    }
+    try {
+      const remoto = this._abrirRemoto(await this.tg.findLatestIndex(this.config.lastBackupMsgId));
+      if (remoto && !remoto.igual) this._aplicarRemoto(remoto);
     } catch (e) { this.log('Could not read the index from the channel:', e.message); }
     migrarCategorias(this.index, this.log);
     this.log(`Index: ${this.index.stats().files} files, ${this.index.stats().dirs} folders.`);
@@ -394,10 +492,8 @@ class Engine {
   /** Junta o índice que outro computador salvou no canal com o deste computador. */
   _aplicarRemoto(remoto) {
     if (this.config.lastBackupMsgId && remoto.msgId <= this.config.lastBackupMsgId) return;
-    const prevParts = [];
-    for (const n of this.index.nodes.values()) {
-      if (n.type === 'file') for (const pt of n.parts || []) if (!pt.chat || pt.dono) prevParts.push(pt);
-    }
+    // Messages are NOT deleted here. The computer that deleted or replaced a file already deleted its
+    // messages; deleting "orphans" after a merge could only add damage if a merge ever went wrong.
     const { json, igualAoRemoto } = mesclarIndices(this._lerBase(), this.index.toJSON(), remoto.data);
     const antes = this.index.stats().files;
     this.index.fromJSON(json);
@@ -406,7 +502,6 @@ class Engine {
     this.config.lastBackupMsgId = remoto.msgId;
     this.saveConfig(this.config);
     if (!igualAoRemoto) this.index.changed(); // envia a versão juntada
-    if (prevParts.length) this.apagarOrfas(prevParts).catch(() => {});
     this._carregarChave();
     const depois = this.index.stats().files;
     this.log(`Changes from another computer applied (${depois - antes >= 0 ? '+' : ''}${depois - antes} files).`);
@@ -423,7 +518,7 @@ class Engine {
   buscarMudancas() {
     return this._serial(async () => {
       if (!this.tg || !this.tg.peer) return false;
-      const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+      const remoto = this._abrirRemoto(await this.tg.findLatestIndex(this.config.lastBackupMsgId));
       this._ultimaBusca = Date.now();
       if (!remoto || remoto.igual) { this._emit(); return false; }
       this._aplicarRemoto(remoto);
@@ -495,6 +590,7 @@ class Engine {
   /** Traz para a unidade os arquivos novos das conversas marcadas. */
   sincronizar() {
     if (this._sync) return this._sync;
+    if (this._trancado && this._semLocal) return Promise.reject(new Error('Enter the encryption password first (Options > Encryption).'));
     this._sync = (async () => {
       try {
         await this.buscarMudancas().catch((e) => this.log('Could not check for changes:', e.message));
@@ -543,6 +639,7 @@ class Engine {
   cicloPastas(completo) {
     return this._serial(async () => {
       if (!this.tg || !this.tg.peer) return;
+      if (this._trancado && this._semLocal) return; // nothing loaded yet: wait for the password
       const meta = this.index.meta;
       if (!meta.pastasMigradas) { // versões antigas: as pastas que já existiam também ganham canal
         for (const n of this.index.list('/')) if (n.type === 'dir') { const t = this.pastas.topo(n.path); if (t) this.pastas.pendentes.add(t); }
@@ -598,6 +695,7 @@ class Engine {
   async mount(letter) {
     if (!this.server) throw new Error('Sign in to Telegram first.');
     if (this.mounter.letter) return this.state();
+    if (this._trancado && this._semLocal) throw new Error('This drive is encrypted: enter the encryption password in Options > Encryption first.');
     if (letter) { this.config.letter = letter; this.saveConfig(this.config); }
     else {
       // automático: usa a letra salva (padrão T) ou a primeira livre a partir do fim
@@ -716,17 +814,29 @@ class Engine {
     return this._serial(async () => {
       // antes de salvar, junta o que outro computador tenha mudado (para não apagar o trabalho dele)
       try {
-        const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+        const remoto = this._abrirRemoto(await this.tg.findLatestIndex(this.config.lastBackupMsgId));
         if (remoto && !remoto.igual) this._aplicarRemoto(remoto);
       } catch (e) { this.log('Could not check the channel index:', e.message); }
+      if (this._trancado) { this.log('Index backup paused: enter the encryption password to merge with the encrypted index on Telegram first.'); return; }
       const old = this.config.lastBackupMsgId;
       const json = this.index.toJSON();
-      const id = await this.tg.backupIndex(json);
+      const chave = this._chaveIndice();
+      const id = await this.tg.backupIndex(json, chave);
       clearTimeout(this._backupTimer); this._backupTimer = null;
       this.config.lastBackupMsgId = id;
+      // Keep the last few index backups on Telegram instead of only one: if a bad index is ever
+      // saved, an older good one is still in the channel to recover from.
+      const hist = (Array.isArray(this.config.backupsIndice) ? this.config.backupsIndice : []).filter((x) => Number.isInteger(x) && x !== id);
+      if (old && old !== id && !hist.includes(old)) hist.push(old);
+      hist.push(id);
+      let apagar = hist.length > BACKUPS_MANTIDOS ? hist.splice(0, hist.length - BACKUPS_MANTIDOS) : [];
+      // First sealed backup: the older plain copies still show file names, so they go now.
+      if (chave && !this.config.indiceSelado) { apagar = apagar.concat(hist.filter((x) => x !== id)); hist.splice(0, hist.length, id); }
+      this.config.indiceSelado = !!chave;
+      this.config.backupsIndice = hist;
       this.saveConfig(this.config);
       this._gravarBase(json);
-      if (old && old !== id) await this.tg.deleteMessages([old]).catch(() => {});
+      if (apagar.length) await this.tg.deleteMessages(apagar).catch(() => {});
       this.log('Index saved to Telegram (rev', this.index.rev + ').');
     }).finally(() => { this._backingUp = false; });
   }
@@ -734,11 +844,13 @@ class Engine {
   async logout() {
     await this.shutdown();
     if (this.tg) { await this.tg.connect().catch(() => {}); await this.tg.logout(); await this.tg.disconnect(); }
-    this.config.session = ''; this.config.channel = null; this.config.lastBackupMsgId = null; this.config.chaveCifra = ''; this.config.cifrar = false;
+    this._trancado = null; this._semLocal = false;
+    this.config.session = ''; this.config.channel = null; this.config.lastBackupMsgId = null; this.config.backupsIndice = []; this.config.indiceSelado = false; this.config.chaveCifra = ''; this.config.cifrar = false;
     if (this.tg) this.tg.chave = null;
     this.saveConfig(this.config);
-    try { fs.rmSync(path.join(this.dataDir, 'indice.json'), { force: true }); } catch {}
-    try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
+    // the index (and its .bak) belongs to this account: the next login may be another one
+    for (const f of [this._arqIndice(), this._arqIndice() + '.bak', this._arqIndice() + '.tmp', this._arqBase()]) { try { fs.rmSync(f, { force: true }); } catch {} }
+    if (this.tg && this.tg.previas) await this.tg.previas.limpar().catch(() => {});
     this.index._reset();
     this.user = null; this.status = 'desconectado';
     this._emit();

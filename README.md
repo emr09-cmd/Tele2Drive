@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.11.1%20beta-2AABEE?style=for-the-badge" alt="Version 0.11.1 beta">
+  <img src="https://img.shields.io/badge/version-1.0.0-2AABEE?style=for-the-badge" alt="Version 1.0.0">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B2B2B?style=for-the-badge&logo=windows" alt="Windows 10 and 11">
   <img src="https://img.shields.io/badge/UI-English-3DFF9A?style=for-the-badge" alt="English UI">
 </p>
@@ -21,10 +21,10 @@
 > translated to English and rebranded. All credit for the original program goes to Xerife Tech.
 > This fork is not affiliated with Xerife Tech or with Telegram.
 
-> [!WARNING]
-> **Beta: test it with files you can afford to lose.** The program may still have bugs nobody has
-> found yet. Do not put family photos, personal documents or the only copy of anything in here.
-> Keep anything irreplaceable somewhere else too.
+> [!NOTE]
+> **Stable since 1.0.0.** The 1.0.0 release closed the known ways the beta could lose or corrupt
+> files (see *Data safety* below). As with any single storage place, keep a second copy of anything
+> irreplaceable.
 
 ---
 
@@ -243,12 +243,22 @@ drive's files itself, and a synchronous call freezes everything. Use `fs.promise
 - **Session encrypted by Windows** (DPAPI, through Electron's `safeStorage`), with a backup copy of
   the config file. Lost the PC? End the session on your phone under Settings › Devices.
 - **Optional file encryption** with your own password: not even Telegram can open the contents.
+  The drive index saved in the channel is encrypted too, so file names, folders and sizes stay
+  private. Update every PC to 1.0.0 when you use encryption.
 - **The program never asks for your account password**, only the Telegram code or the two-step
   password if you have one.
 - **No telemetry**, no third-party server in the middle: your PC talks straight to Telegram.
-- **Beta:** Tele2Drive is still being tested. Do not use it as the only place for important files.
-  Telegram was not designed as a backup service either: keep a copy of anything irreplaceable in
-  more than one place.
+- **Data safety built in** (since 1.0.0):
+  - downloads are size-checked: a file Telegram returns short fails loudly instead of arriving
+    silently truncated;
+  - an interrupted copy into the drive is discarded, never saved as a half file;
+  - the local index is written atomically with a previous-copy fallback, and the last 5 index
+    backups are kept in the channel;
+  - if Telegram suddenly reports most of the drive as "deleted" (wrong channel, bad session), the
+    app refuses to act on it instead of wiping the index;
+  - a network error at sign-in never makes the app switch to a new, empty channel.
+- Telegram was not designed as a backup service: keep a copy of anything irreplaceable in more
+  than one place.
 
 ## License and credits
 

@@ -137,10 +137,7 @@ if ($Release) {
 
   $tag   = "v$versao"
   $notas = @"
-## Tele2Drive $versao (beta)
-
-> [!WARNING]
-> **Beta: test it with files you can afford to lose.** Keep anything irreplaceable somewhere else too.
+## Tele2Drive $versao
 
 Turn Telegram into an unlimited drive on Windows: a drive letter in File Explorer, QR-code sign-in,
 folders that become private channels, sync and multiple PCs.
@@ -166,7 +163,7 @@ Windows 10 and 11 (64-bit). If Windows shows "Windows protected your PC", click 
     gh release upload $tag $a1 $a2 --repo $full --clobber
     gh release edit $tag --repo $full --notes-file $nf
   } else {
-    gh release create $tag $a1 $a2 --repo $full --title "Tele2Drive $versao (beta)" --notes-file $nf --latest
+    gh release create $tag $a1 $a2 --repo $full --title "Tele2Drive $versao" --notes-file $nf --latest
   }
   Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
   "RELEASE: https://github.com/$full/releases/tag/$tag"

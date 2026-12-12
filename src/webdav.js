@@ -80,8 +80,9 @@ class DriveServer {
 
   async _handle(req, res) {
     if (this.token) {
-      const auth = req.headers.authorization || '';
-      if (auth !== `Bearer ${this.token}`) { res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }); return res.end(); }
+      const auth = Buffer.from(String(req.headers.authorization || ''));
+      const want = Buffer.from(`Bearer ${this.token}`);
+      if (auth.length !== want.length || !crypto.timingSafeEqual(auth, want)) { res.writeHead(401, { 'WWW-Authenticate': 'Bearer' }); return res.end(); }
     }
     const p = this._pathOf(req);
     res.setHeader('DAV', '1,2');
@@ -191,8 +192,9 @@ class DriveServer {
     res.writeHead(status, headers);
     if (req.method === 'HEAD' || size === 0) return res.end();
 
-    const t = this._track('baixando', baseOf(node.path), end - start + 1);
-    let aborted = false;
+    const esperado = end - start + 1;
+    const t = this._track('baixando', baseOf(node.path), esperado);
+    let aborted = false, escrito = 0;
     res.on('close', () => { aborted = true; });
     try {
       let partStart = 0;
@@ -201,29 +203,53 @@ class DriveServer {
         if (partEnd >= start && partStart <= end) {
           const s = Math.max(start, partStart) - partStart;
           const e = Math.min(end, partEnd) - partStart;
+          let daParte = 0;
           for await (const buf of this.storage.readRange(part, s, e)) {
             if (aborted) break;
+            daParte += buf.length; escrito += buf.length;
             t.done += buf.length;
             if (Date.now() - (t.aviso || 0) > 1000) { t.aviso = Date.now(); this.onActivity(); }
             if (!res.write(buf)) await new Promise((r) => { const ok = () => { res.off('drain', ok); res.off('close', ok); r(); }; res.on('drain', ok); res.on('close', ok); });
           }
+          // Telegram returned less than the index says this part holds: never hand the client a
+          // silently truncated file (it would look like a complete, corrupt copy).
+          if (!aborted && !part.thumb && daParte !== e - s + 1) throw Object.assign(new Error(`Telegram returned ${daParte} of ${e - s + 1} bytes`), { code: 'ESHORT' });
         }
         if (aborted) break;
         partStart += part.size;
       }
+      if (!aborted && !(node.parts || []).some((x) => x.thumb) && escrito !== esperado) throw Object.assign(new Error(`Read ${escrito} of ${esperado} bytes`), { code: 'ESHORT' });
       res.end();
     } catch (e) {
       this.log('Failed to read', node.path, e.message);
-      if (e && e.code === 'ENOENT' && !aborted && this.index.get(node.path)) {
-        try {
-          const manter = this.ganchos.antesDeApagar ? this.ganchos.antesDeApagar(node.path) : false;
-          const removed = this.index.remove(node.path);
-          this.log(`Removed missing file from index (deleted on Telegram): ${node.path}`);
-          if (!manter && removed.length > 1) this._deleteOrphans(removed).catch(() => {});
-        } catch {}
-      }
+      if (e && e.code === 'ENOENT' && !aborted) this._verificarSumico(node).catch(() => {});
       res.destroy(e);
     } finally { this._untrack(t); }
+  }
+
+  /**
+   * A read said a message is gone. Double-check with a separate request before touching the index
+   * (one failed read is not proof), and only remove the index entry: the file's other parts are
+   * never deleted from Telegram here.
+   */
+  async _verificarSumico(node) {
+    if (!this.storage.mensagensExistem || this.index.get(node.path) !== node) return;
+    const grupos = new Map();
+    for (const pt of node.parts || []) {
+      const k = pt.chat ? JSON.stringify(pt.chat) : '';
+      if (!grupos.has(k)) grupos.set(k, []);
+      grupos.get(k).push(pt.msgId);
+    }
+    let falta = false;
+    for (const [k, ids] of grupos) {
+      const existe = await this.storage.mensagensExistem(k ? JSON.parse(k) : null, ids);
+      if (!Array.isArray(existe) || existe.length !== ids.length) return;
+      if (existe.some((x) => !x)) falta = true;
+    }
+    if (!falta || this.index.get(node.path) !== node) return;
+    if (this.ganchos.antesDeApagar) this.ganchos.antesDeApagar(node.path);
+    this.index.remove(node.path);
+    this.log(`Removed from the drive (its message was deleted on Telegram): ${node.path}`);
   }
 
   async _put(req, res, p) {
@@ -281,7 +307,8 @@ class DriveServer {
           if (noEnvio >= PART_SIZE) await fechar();
         }
       }
-      if (fim || req.aborted) throw new Error('Upload cancelled');
+      // an aborted chunked upload can end the stream without an error: never save it as a file
+      if (fim || req.aborted || !req.complete) throw new Error('Upload cancelled');
       if (envio && noEnvio > 0) await fechar();
       const recebido = parts.reduce((a, x) => a + x.size, 0);
       if (total !== null && recebido !== total) throw new Error(`Incomplete upload (${recebido} of ${total} bytes)`);
@@ -338,7 +365,7 @@ class DriveServer {
     await this._readBody(req);
     if (this.index.get(p)) { res.writeHead(405); return res.end(); }
     const parent = this.index.get(parentOf(p));
-    if (!parent) { res.writeHead(409); return res.end(); }
+    if (!parent || parent.type !== 'dir') { res.writeHead(409); return res.end(); }
     this.index.mkdir(p);
     if (this.ganchos.aoCriarPasta) this.ganchos.aoCriarPasta(p);
     res.writeHead(201);

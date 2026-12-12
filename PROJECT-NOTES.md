@@ -159,3 +159,35 @@ download click, skip click).
   must be downloaded again on a fresh clone.
 - The embedded key stays extractable from the .exe (XOR obfuscation). If this build is ever shared,
   build a variant without `src/chave-api.dat` so each user must enter their own key.
+
+## 1.0.0 — out of beta: data-safety fixes
+
+Every fix has a regression test in `test/test-seguranca.js` (part of `npm test`).
+
+- **index-store**: `copy` onto itself / into itself / over a parent and `move` over a parent of the
+  source used to delete the source first (then crash). Now refused with EINVAL. `copy` also requires
+  the destination folder to exist. `saveNow` fsyncs before the rename, keeps `indice.json.bak`, and
+  retries the rename on EPERM/EBUSY; `load` falls back to the `.bak` (`loadedFrom`).
+- **Merge**: the base is ignored when the local index is older than it (`local.rev < base.rev`), so
+  a restored/empty local index can no longer read as "everything was deleted here". After a merge
+  no messages are deleted any more (the computer that deleted a file already deleted its messages).
+- **Startup with no local index**: if the index on Telegram cannot be read, sign-in fails and
+  retries instead of carrying on with an empty index that the next backup would publish.
+- **Channel lookup**: a network error while checking the saved channel no longer leads to searching
+  for / creating another channel. The search finds the marked channel even if the user renamed it.
+  If the channel id really changes, the old local index is archived as `indice-<id>.json`.
+- **Index backups**: the last 5 backups stay in the channel (`config.backupsIndice`) instead of 1.
+  `findLatestIndex` also checks the pinned message and the known id, and validates the JSON.
+- **"Deleted on Telegram" checks** (main channel, folder channels, failed reads): refuse when more
+  than 20 items and more than half look missing (`pareceErroEmMassa`); never delete the surviving
+  parts of a split file; a failed read is double-checked before the index entry is removed.
+- **Reads**: every chunk is length-checked against the index (except imported photos, whose size
+  is approximate) and the response is destroyed if Telegram returned short — no silent truncation.
+- **Uploads**: a chunked upload that ends without `req.complete` is discarded.
+- **Read cache**: keys include the main channel id; logout clears the cache and the `.bak`.
+- **Folder import**: English split-file captions `(part i/n)` were not recognised (regex only had
+  Portuguese `parte`), so pieces from another PC were imported as junk files.
+- WebDAV token compared with `timingSafeEqual`; MKCOL under a file returns 409.
+
+Known limitation kept on purpose: the index backup on Telegram is not encrypted, so names and sizes
+of encrypted files are visible to anyone with access to the account (contents are not).

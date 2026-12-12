@@ -155,6 +155,10 @@ const TOMBSTONE_TTL_MS = 30 * 24 * 3600 * 1000;
 
 /** Merge de 3 vias dos índices (JSON de IndexStore.toJSON). Retorna {json, igualAoRemoto}. */
 function mesclarIndices(base, local, remoto) {
+  // The base is only a valid common ancestor if the local index descends from it. A local index
+  // older than the base (restored from .bak, recreated empty, rolled back) would make every file
+  // added since look "deleted on this computer" — drop the base and rely on tombstones instead.
+  if (base && local && (Number(local.rev) || 0) < (Number(base.rev) || 0)) base = null;
   const mapa = (j) => new Map((j?.nodes || []).filter((n) => n.path !== '/').map((n) => [keyOf(n.path), n]));
   const B = mapa(base), L = mapa(local), R = mapa(remoto);
   const now = Date.now();
@@ -192,6 +196,16 @@ function mesclarIndices(base, local, remoto) {
   };
 }
 
+/**
+ * Circuit breaker for "deleted on Telegram" checks. Real deletions from the phone come a few at a
+ * time; most of the drive suddenly "missing" means the wrong channel, a bad session or an API
+ * hiccup — and acting on it would wipe the index. More than 20 items AND more than half of what
+ * was checked = refuse.
+ */
+function pareceErroEmMassa(faltando, total) {
+  return faltando > 20 && faltando > total / 2;
+}
+
 /** Verifica no canal principal do TeleDisco se algum arquivo teve sua mensagem apagada no Telegram. */
 async function reconciliarMensagensPrincipal(tg, index, log, apagarOrfas) {
   const itens = [];
@@ -203,20 +217,27 @@ async function reconciliarMensagensPrincipal(tg, index, log, apagarOrfas) {
   }
   if (!itens.length) return 0;
   const sumiram = new Set();
+  let faltando = 0;
   for (let a = 0; a < itens.length; a += 100) {
     const lote = itens.slice(a, a + 100);
     const existe = await tg.mensagensExistem(null, lote.map((x) => x.id));
-    lote.forEach((x, j) => { if (!existe[j]) sumiram.add(x.path); });
+    if (!Array.isArray(existe) || existe.length !== lote.length) throw new Error('Unexpected answer while checking messages');
+    lote.forEach((x, j) => { if (!existe[j]) { sumiram.add(x.path); faltando++; } });
+  }
+  if (pareceErroEmMassa(faltando, itens.length)) {
+    if (log) log(`Main channel: ${faltando} of ${itens.length} messages look missing. That is too many to be real deletions, so nothing was removed from the drive. Check that the right Tele2Drive channel is in use.`);
+    return 0;
   }
   let removidos = 0;
   for (const p of sumiram) {
     if (!index.get(p)) continue;
-    const restos = index.remove(p);
+    // Only the index entry goes. The other parts of a multi-part file stay on Telegram: deleting
+    // them would make a partial recovery impossible.
+    index.remove(p);
     removidos++;
-    if (apagarOrfas && restos.length > 1) await apagarOrfas(restos).catch(() => {});
   }
   if (removidos && log) log(`Main channel: ${removidos} file(s) deleted on Telegram removed from the drive.`);
   return removidos;
 }
 
-module.exports = { importarConversas, mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal, categoria, nomeSeguro, chaveDoRef, chaveDaParte, PASTA_RAIZ };
+module.exports = { importarConversas, mesclarIndices, migrarCategorias, reconciliarMensagensPrincipal, pareceErroEmMassa, categoria, nomeSeguro, chaveDoRef, chaveDaParte, PASTA_RAIZ };

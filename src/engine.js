@@ -22,6 +22,8 @@ function normalizaTelefone(p) {
   return '+' + d;
 }
 
+const BACKUPS_MANTIDOS = 5; // index backups kept in the channel
+
 const comTempo = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), ms))]);
 
 class Engine {
@@ -352,6 +354,14 @@ class Engine {
     this.user = await comTempo(this.tg.me(), 30000);
     this.log('Signed in as', this.user.name || this.user.phone);
     const ch = await comTempo(this.tg.ensureChannel(this.config.channel), 60000);
+    const anterior = this.config.channel && this.config.channel.id;
+    if (anterior && String(anterior) !== String(ch.id)) {
+      // The local index points at messages of another channel: keep it aside instead of letting the
+      // checks below conclude that every file was deleted.
+      this._arquivarIndiceLocal(anterior);
+      this.config.lastBackupMsgId = null;
+      this.log(`The drive channel changed. The previous local index was kept as indice-${anterior}.json.`);
+    }
     if (ch.created) this.log('Private channel created:', ch.title);
     else this.log('Using channel:', ch.title || this.config.channel?.title);
     this.config.channel = { id: ch.id, hash: ch.hash, title: ch.title || this.config.channel?.title || 'Tele2Drive' };
@@ -366,21 +376,44 @@ class Engine {
     if (this.onLoggedIn) this.onLoggedIn();
   }
 
+  _arqIndice() { return path.join(this.dataDir, 'indice.json'); }
+
+  _arquivarIndiceLocal(sufixo) {
+    const destino = path.join(this.dataDir, `indice-${String(sufixo).replace(/[^\w-]/g, '')}.json`);
+    try { if (fs.existsSync(this._arqIndice())) fs.copyFileSync(this._arqIndice(), destino); } catch {}
+    for (const f of [this._arqIndice(), this._arqIndice() + '.bak', this._arqIndice() + '.tmp', this._arqBase()]) { try { fs.rmSync(f, { force: true }); } catch {} }
+    this.index._reset();
+  }
+
   async _loadIndex(fresh) {
     const hasLocal = this.index.load();
+    if (hasLocal && this.index.loadedFrom === 'backup') {
+      // The previous copy is older than the last sync: the base no longer describes it.
+      try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
+      this.log('The local index was damaged: the previous copy was restored and will be merged with the one on Telegram.');
+    }
     if (fresh) { if (!hasLocal) this.index.saveNow(); return; }
+    if (!hasLocal) {
+      // Nothing local: the index on Telegram is the only copy. If it cannot be read right now,
+      // stop here — carrying on with an empty index would overwrite the real one at the next backup.
+      let remoto;
+      try { remoto = await this.tg.findLatestIndex(null); }
+      catch (e) { throw new Error('Could not read the drive index from Telegram (' + (e.errorMessage || e.message) + '). Try again in a moment.'); }
+      if (remoto && remoto.data) {
+        this.index.fromJSON(remoto.data);
+        this.index.saveNow();
+        this._gravarBase(remoto.data);
+        this.config.lastBackupMsgId = remoto.msgId;
+        this.saveConfig(this.config);
+        this.log(`Index restored from Telegram (${this.index.stats().files} files).`);
+      } else this.log('No index found on Telegram: starting with an empty drive.');
+      migrarCategorias(this.index, this.log);
+      this.log(`Index: ${this.index.stats().files} files, ${this.index.stats().dirs} folders.`);
+      return;
+    }
     try {
-      const remoto = await this.tg.findLatestIndex(hasLocal ? this.config.lastBackupMsgId : null);
-      if (remoto && !remoto.igual) {
-        if (!hasLocal) {
-          this.index.fromJSON(remoto.data);
-          this.index.saveNow();
-          this._gravarBase(remoto.data);
-          this.config.lastBackupMsgId = remoto.msgId;
-          this.saveConfig(this.config);
-          this.log(`Index restored from Telegram (${this.index.stats().files} files).`);
-        } else this._aplicarRemoto(remoto);
-      }
+      const remoto = await this.tg.findLatestIndex(this.config.lastBackupMsgId);
+      if (remoto && !remoto.igual) this._aplicarRemoto(remoto);
     } catch (e) { this.log('Could not read the index from the channel:', e.message); }
     migrarCategorias(this.index, this.log);
     this.log(`Index: ${this.index.stats().files} files, ${this.index.stats().dirs} folders.`);
@@ -394,10 +427,8 @@ class Engine {
   /** Junta o índice que outro computador salvou no canal com o deste computador. */
   _aplicarRemoto(remoto) {
     if (this.config.lastBackupMsgId && remoto.msgId <= this.config.lastBackupMsgId) return;
-    const prevParts = [];
-    for (const n of this.index.nodes.values()) {
-      if (n.type === 'file') for (const pt of n.parts || []) if (!pt.chat || pt.dono) prevParts.push(pt);
-    }
+    // Messages are NOT deleted here. The computer that deleted or replaced a file already deleted its
+    // messages; deleting "orphans" after a merge could only add damage if a merge ever went wrong.
     const { json, igualAoRemoto } = mesclarIndices(this._lerBase(), this.index.toJSON(), remoto.data);
     const antes = this.index.stats().files;
     this.index.fromJSON(json);
@@ -406,7 +437,6 @@ class Engine {
     this.config.lastBackupMsgId = remoto.msgId;
     this.saveConfig(this.config);
     if (!igualAoRemoto) this.index.changed(); // envia a versão juntada
-    if (prevParts.length) this.apagarOrfas(prevParts).catch(() => {});
     this._carregarChave();
     const depois = this.index.stats().files;
     this.log(`Changes from another computer applied (${depois - antes >= 0 ? '+' : ''}${depois - antes} files).`);
@@ -724,9 +754,16 @@ class Engine {
       const id = await this.tg.backupIndex(json);
       clearTimeout(this._backupTimer); this._backupTimer = null;
       this.config.lastBackupMsgId = id;
+      // Keep the last few index backups on Telegram instead of only one: if a bad index is ever
+      // saved, an older good one is still in the channel to recover from.
+      const hist = (Array.isArray(this.config.backupsIndice) ? this.config.backupsIndice : []).filter((x) => Number.isInteger(x) && x !== id);
+      if (old && old !== id && !hist.includes(old)) hist.push(old);
+      hist.push(id);
+      const apagar = hist.length > BACKUPS_MANTIDOS ? hist.splice(0, hist.length - BACKUPS_MANTIDOS) : [];
+      this.config.backupsIndice = hist;
       this.saveConfig(this.config);
       this._gravarBase(json);
-      if (old && old !== id) await this.tg.deleteMessages([old]).catch(() => {});
+      if (apagar.length) await this.tg.deleteMessages(apagar).catch(() => {});
       this.log('Index saved to Telegram (rev', this.index.rev + ').');
     }).finally(() => { this._backingUp = false; });
   }
@@ -734,11 +771,12 @@ class Engine {
   async logout() {
     await this.shutdown();
     if (this.tg) { await this.tg.connect().catch(() => {}); await this.tg.logout(); await this.tg.disconnect(); }
-    this.config.session = ''; this.config.channel = null; this.config.lastBackupMsgId = null; this.config.chaveCifra = ''; this.config.cifrar = false;
+    this.config.session = ''; this.config.channel = null; this.config.lastBackupMsgId = null; this.config.backupsIndice = []; this.config.chaveCifra = ''; this.config.cifrar = false;
     if (this.tg) this.tg.chave = null;
     this.saveConfig(this.config);
-    try { fs.rmSync(path.join(this.dataDir, 'indice.json'), { force: true }); } catch {}
-    try { fs.rmSync(this._arqBase(), { force: true }); } catch {}
+    // the index (and its .bak) belongs to this account: the next login may be another one
+    for (const f of [this._arqIndice(), this._arqIndice() + '.bak', this._arqIndice() + '.tmp', this._arqBase()]) { try { fs.rmSync(f, { force: true }); } catch {} }
+    if (this.tg && this.tg.previas) await this.tg.previas.limpar().catch(() => {});
     this.index._reset();
     this.user = null; this.status = 'desconectado';
     this._emit();

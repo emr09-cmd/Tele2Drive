@@ -10,7 +10,7 @@
 // Tudo fica no índice (meta.pastas), então os outros computadores recebem junto.
 const path = require('path');
 const { keyOf, parentOf, baseOf, norm } = require('./index-store');
-const { nomeSeguro, chaveDaParte, PASTA_RAIZ } = require('./sync');
+const { nomeSeguro, chaveDaParte, pareceErroEmMassa, PASTA_RAIZ } = require('./sync');
 
 const ESPERA_LEGENDA = 10 * 60 * 1000; // arquivos enviados pela unidade de outro PC: espera o índice dele chegar
 const tag = (pt) => chaveDaParte(pt) || 'tdc:' + pt.msgId;
@@ -237,7 +237,7 @@ class Pastas {
         if (legenda.startsWith('🔒 ')) continue; // arquivo cifrado enviado pela unidade: só o índice sabe o nome
         if (legenda.startsWith('📁 ')) {
           // enviado pela unidade (talvez em outro PC): espera o índice de lá; depois recupera no caminho original
-          if (/\(parte \d+(\/\d+)?\)$/.test(legenda)) continue;
+          if (/\((?:part|parte) \d+(\/\d+)?\)$/.test(legenda)) continue; // one piece of a split file: only the index can rebuild it
           if (Date.now() - msg.date * 1000 < ESPERA_LEGENDA) { menorAdiado = Math.min(menorAdiado, msg.id); continue; }
           const orig = norm(legenda.slice(2).trim());
           const rel = orig.split('/').slice(2).join('/');
@@ -280,15 +280,20 @@ class Pastas {
       };
       walk(keyOf(e.path));
       const sumiram = new Set();
+      let faltando = 0;
       for (let a = 0; a < itens.length; a += 100) {
         const lote = itens.slice(a, a + 100);
         const existe = await this.tg.mensagensExistem(e.ref, lote.map((x) => x.id));
-        lote.forEach((x, j) => { if (!existe[j]) sumiram.add(x.n.path); });
+        if (!Array.isArray(existe) || existe.length !== lote.length) throw new Error('Unexpected answer while checking messages');
+        lote.forEach((x, j) => { if (!existe[j]) { sumiram.add(x.n.path); faltando++; } });
+      }
+      if (pareceErroEmMassa(faltando, itens.length)) {
+        this.log(`Channel "${e.title}": ${faltando} of ${itens.length} messages look missing — too many to be real deletions, nothing was removed.`);
+        continue;
       }
       for (const p of sumiram) {
         if (!this.index.get(p)) continue;
-        const restos = this.index.remove(p);
-        await this.e.apagarOrfas(restos.filter((pt) => !(pt.chat && String(pt.chat.id) === String(e.ref.id))));
+        this.index.remove(p); // other parts of a split file stay on Telegram (partial recovery stays possible)
       }
       if (sumiram.size) this.log(`Channel "${e.title}": ${sumiram.size} file(s) deleted on Telegram left the folder.`);
     }

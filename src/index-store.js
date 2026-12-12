@@ -39,12 +39,24 @@ class IndexStore {
     this.children.set('/', new Set());
   }
 
+  /**
+   * Loads the local index. Falls back to the previous good copy (.bak) when the main file is
+   * missing or corrupt (power cut, disk full). `this.loadedFrom` says which one was used:
+   * 'main' | 'backup' | null. A backup is older than what was last synced, so callers must not
+   * treat files missing from it as deleted (see engine._aplicarRemoto).
+   */
   load() {
-    try {
-      const data = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.fromJSON(data);
-      return true;
-    } catch { return false; }
+    this.loadedFrom = null;
+    for (const [f, origem] of [[this.file, 'main'], [this.file + '.bak', 'backup']]) {
+      try {
+        const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+        if (!data || !Array.isArray(data.nodes)) continue;
+        this.fromJSON(data);
+        this.loadedFrom = origem;
+        return true;
+      } catch {}
+    }
+    return false;
   }
 
   fromJSON(data) {
@@ -103,8 +115,19 @@ class IndexStore {
     clearTimeout(this._saveTimer);
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = this.file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(this.toJSON()));
-    fs.renameSync(tmp, this.file);
+    // write + fsync before the rename: otherwise a power cut can leave a zero-length index
+    const fd = fs.openSync(tmp, 'w');
+    try { fs.writeSync(fd, JSON.stringify(this.toJSON())); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    // keep the previous good copy: load() falls back to it if the main file is ever unreadable
+    try { if (fs.existsSync(this.file)) fs.copyFileSync(this.file, this.file + '.bak'); } catch {}
+    // Windows: antivirus/indexer can hold the file for a moment (EPERM/EBUSY) — retry briefly
+    for (let t = 0; ; t++) {
+      try { fs.renameSync(tmp, this.file); return; }
+      catch (e) {
+        if (t >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        const until = Date.now() + 50; while (Date.now() < until) { /* short spin, sync on purpose */ }
+      }
+    }
   }
 
   get(p) { return this.nodes.get(keyOf(p)) || null; }
@@ -189,6 +212,10 @@ class IndexStore {
     if ((keyOf(dst) + '/').startsWith(keyOf(from) + '/') && keyOf(dst) !== keyOf(from)) {
       throw Object.assign(new Error('Cannot move a folder into itself'), { code: 'EINVAL' });
     }
+    // Overwriting one of the source's own parent folders would delete the source first.
+    if (keyOf(dst) === '/' || keyOf(from).startsWith(keyOf(dst) + '/')) {
+      throw Object.assign(new Error('Cannot replace a folder that contains the source'), { code: 'EINVAL' });
+    }
     const parent = this.get(parentOf(dst));
     if (!parent || parent.type !== 'dir') throw Object.assign(new Error('Destination folder does not exist'), { code: 'ENOENT' });
     let removed = [];
@@ -225,6 +252,13 @@ class IndexStore {
     const src = this.get(from);
     if (!src) throw Object.assign(new Error('Source does not exist'), { code: 'ENOENT' });
     const dst = norm(to);
+    const ks = keyOf(from), kd = keyOf(dst);
+    // Copying onto itself, into itself or over one of its parents would delete the source first.
+    if (kd === ks || kd === '/' || kd.startsWith(ks + '/') || ks.startsWith(kd + '/')) {
+      throw Object.assign(new Error('Cannot copy a file or folder onto itself'), { code: 'EINVAL' });
+    }
+    const parent = this.get(parentOf(dst));
+    if (!parent || parent.type !== 'dir') throw Object.assign(new Error('Destination folder does not exist'), { code: 'ENOENT' });
     let removed = [];
     if (this.get(dst)) {
       if (!overwrite) throw Object.assign(new Error('Destination already exists'), { code: 'EEXIST' });

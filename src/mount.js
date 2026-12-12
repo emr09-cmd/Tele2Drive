@@ -112,7 +112,7 @@ class Mounter {
       '--low-level-retries=20',
       '--transfers=2',
       `--cache-dir=${this.cacheDir}`,
-      `--volname=${label || 'Tele2Drive'}`,
+      `--volname=${String(label || 'Storage').replace(/[\\/:*?"<>|]/g, '').slice(0, 32) || 'Storage'}`,
       '-o', 'FileSystemName=Tele2Drive',
       '--log-level=NOTICE',
       '--no-checksum',

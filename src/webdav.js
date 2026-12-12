@@ -8,7 +8,10 @@ const crypto = require('crypto');
 const { norm, parentOf, baseOf, tagParte: tagMsg } = require('./index-store');
 
 const PART_SIZE = 1900 * 1024 * 1024; // abaixo do limite de 2 GB por arquivo do Telegram
-const FAKE_TOTAL = 1024 ** 5; // 1 PB: o Windows mostra a unidade como "infinita"
+// Biggest size Windows can show: disk sizes are 64-bit and rclone reads the quota as a signed
+// int64, so the ceiling is 2^63-1 bytes, which Explorer shows as about 8 EB. (YB would need 80 bits.)
+const FAKE_TOTAL = (1n << 63n) - 1n;
+const DRIVE_NAME = 'Storage';
 
 const esc = (s) => String(s).replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c]));
 const hrefOf = (p, isDir) => {
@@ -112,13 +115,14 @@ class DriveServer {
     const isDir = node.type === 'dir';
     const mtime = new Date(node.mtime || Date.now()).toUTCString();
     const ctime = new Date(node.ctime || node.mtime || Date.now()).toISOString();
-    const name = node.path === '/' ? 'Tele2Drive' : baseOf(node.path);
+    const name = node.path === '/' ? DRIVE_NAME : baseOf(node.path);
     let props = `<D:displayname>${esc(name)}</D:displayname><D:getlastmodified>${mtime}</D:getlastmodified><D:creationdate>${ctime}</D:creationdate>`;
     if (isDir) {
       props += '<D:resourcetype><D:collection/></D:resourcetype>';
       if (node.path === '/') {
-        const used = this.index.stats().bytes;
-        props += `<D:quota-used-bytes>${used}</D:quota-used-bytes><D:quota-available-bytes>${FAKE_TOTAL - used}</D:quota-available-bytes>`;
+        const used = BigInt(Math.max(0, Math.floor(this.index.stats().bytes || 0)));
+        const free = FAKE_TOTAL > used ? FAKE_TOTAL - used : 0n;
+        props += `<D:quota-used-bytes>${used}</D:quota-used-bytes><D:quota-available-bytes>${free}</D:quota-available-bytes>`;
       }
     } else {
       const ext = path.extname(node.path).toLowerCase();

@@ -1,6 +1,6 @@
 {
   "name": "tele2drive",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tele2Drive - use Telegram as an unlimited drive on Windows",
   "main": "main.js",
   "author": "dimzfrantic",

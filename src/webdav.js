@@ -8,8 +8,9 @@ const crypto = require('crypto');
 const { norm, parentOf, baseOf, tagParte: tagMsg } = require('./index-store');
 
 const PART_SIZE = 1900 * 1024 * 1024; // abaixo do limite de 2 GB por arquivo do Telegram
-// Biggest size Windows can show: disk sizes are 64-bit and rclone reads the quota as a signed
-// int64, so the ceiling is 2^63-1 bytes, which Explorer shows as about 8 EB. (YB would need 80 bits.)
+// Report the biggest quota rclone accepts (int64). On 64-bit Windows rclone then clips the volume to
+// 2^43-1 blocks of 4 KiB (mountlib.ClipBlocks) = just under 32 PiB, so Explorer shows "31.9 PB".
+// That clip is rclone's own ceiling: nothing sent from here can make the drive show EB or YB.
 const FAKE_TOTAL = (1n << 63n) - 1n;
 const DRIVE_NAME = 'Storage';
 
